@@ -5,7 +5,8 @@ connects to Picarto's bot chat WebSocket, feeds chat messages into the engine's
 pre-process pipeline, sends engine replies back to Picarto, and can delete a
 message on the engine's request.
 
-Scope is deliberately small: **ingest, send, delete**. Moderation, whispers, and
+Scope is deliberately small: **chat ingest, send, delete**, plus best-effort
+public stream start/end logging and viewer counts. Moderation, whispers, and
 richer Picarto events are not implemented yet.
 
 ## Credentials
@@ -36,10 +37,21 @@ All keys live under `module_specific` in `config.json`:
 | `reconnect_max_secs` | `30` | Maximum exponential backoff delay |
 | `outbound_queue_cap` | `64` | Bounded engine→Picarto send queue size |
 | `auth_timeout_secs` | `30` | Seconds to wait for the authentication frame after connecting |
+| `stream_poll_interval_secs` | `30` | Public channel poll interval for stream start/end + viewers |
 
 Sends are handed from the engine read loop to the Picarto task over a bounded
 channel. If the queue is full the newest send is dropped with a warning; the
 engine read loop is never blocked.
+
+## Stream monitor
+
+Every `stream_poll_interval_secs` the adapter calls the public channel endpoint
+(`https://api.picarto.tv/api/v1/channel/name/<username>`) and reports viewers
+via `ChannelStats`. On the offline→online transition it emits
+`[stream-start] picarto: channel '...' went live at <last_live> — title: "..."`;
+on online→offline it emits `[stream-end] picarto: channel '...' went offline at
+<now>`. `last_live` (`YYYY-MM-DD HH:MM:SS`, assumed UTC) is normalized to ISO;
+if missing, the current UTC time is used. Failed polls are skipped quietly.
 
 ## Protocol notes
 

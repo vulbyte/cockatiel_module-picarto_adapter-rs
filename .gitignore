@@ -2,3 +2,6 @@
 config.json
 .env
 .picarto-adapter.lock
+
+# runtime dev config (may contain tokens)
+dev-config.json

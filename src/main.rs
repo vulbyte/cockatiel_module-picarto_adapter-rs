@@ -6,8 +6,9 @@
 //! payloads are sent back over the same socket, including a post-send
 //! `removeMessage` when the engine asks for a trigger message to be deleted.
 //!
-//! Scope is intentionally small: ingest, send, delete. No moderation,
-//! whisper, or richer Picarto events yet.
+//! Also registers and handles the shared moderation commands (`ban`, `timeout`,
+//! `kick`, `unban`, `untimeout`), bridging engine `mod_execute` results to
+//! Picarto's bot moderation frames (timeout has no native primitive).
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
@@ -40,10 +41,53 @@ const DEFAULT_RECONNECT_BASE_SECS: u32 = 1;
 const DEFAULT_RECONNECT_MAX_SECS: u32 = 30;
 const DEFAULT_OUTBOUND_QUEUE_CAP: u32 = 64;
 const DEFAULT_AUTH_TIMEOUT_SECS: u32 = 30;
+const DEFAULT_STREAM_POLL_INTERVAL_SECS: u32 = 30;
 const ENV_USERNAME: &str = "PICARTO_USERNAME";
 const ENV_OAUTH_TOKEN: &str = "PICARTO_OAUTH_TOKEN";
 const ENV_KEYS: &[&str] = &[ENV_USERNAME, ENV_OAUTH_TOKEN];
 const INSTANCE_LOCK: &str = ".picarto-adapter.lock";
+const DEFAULT_TIMEOUT_SECS: i32 = 300;
+
+/// Outbound work for the Picarto socket task: either an engine chat/delete
+/// send or a native moderation frame produced by `mod_execute`.
+#[derive(Debug, Clone)]
+enum PicartoOutbound {
+    Send(Box<SendToPlatforms>),
+    ModerationFrame(Value),
+}
+
+/// Chat commands registered with the engine (re-registered on reconnect).
+fn moderation_commands() -> Vec<Command> {
+    let specs = [
+        ("ban", "ban a user"),
+        ("timeout", "timeout a user"),
+        ("kick", "kick a user"),
+        ("unban", "unban a user"),
+        ("untimeout", "remove a user's timeout"),
+    ];
+    specs
+        .into_iter()
+        .map(|(name, description)| Command {
+            command_name: name.to_string(),
+            command_flag: "!".to_string(),
+            command_description: description.to_string(),
+            command_flags: vec![],
+            raw_args: String::new(),
+        })
+        .collect()
+}
+
+async fn register_commands(
+    write: &Arc<AsyncMutex<WsWriteHalf>>,
+    identity: &Arc<AsyncMutex<EngineIdentity>>,
+) {
+    let commands = Commands {
+        commands: moderation_commands(),
+        alert_on_unknown_command: false,
+    };
+    send_container(write, identity, EnginePayload::Commands(commands)).await;
+    info!("registered !ban, !timeout, !kick, !unban and !untimeout commands");
+}
 
 /// Mirrors the Twitch adapter: create `.env` with every expected key present
 /// (empty when unset) and owner-only permissions, so the engine/TUI credential
@@ -180,6 +224,7 @@ struct Settings {
     reconnect_max_secs: u32,
     outbound_queue_cap: u32,
     auth_timeout_secs: u32,
+    stream_poll_interval_secs: u32,
 }
 
 impl Default for Settings {
@@ -193,6 +238,7 @@ impl Default for Settings {
             reconnect_max_secs: DEFAULT_RECONNECT_MAX_SECS,
             outbound_queue_cap: DEFAULT_OUTBOUND_QUEUE_CAP,
             auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
+            stream_poll_interval_secs: DEFAULT_STREAM_POLL_INTERVAL_SECS,
         }
     }
 }
@@ -220,6 +266,11 @@ impl Settings {
             reconnect_max_secs: u32_field(ms, "reconnect_max_secs", DEFAULT_RECONNECT_MAX_SECS),
             outbound_queue_cap: u32_field(ms, "outbound_queue_cap", DEFAULT_OUTBOUND_QUEUE_CAP),
             auth_timeout_secs: u32_field(ms, "auth_timeout_secs", DEFAULT_AUTH_TIMEOUT_SECS),
+            stream_poll_interval_secs: u32_field(
+                ms,
+                "stream_poll_interval_secs",
+                DEFAULT_STREAM_POLL_INTERVAL_SECS,
+            ),
         }
     }
 
@@ -255,6 +306,8 @@ fn backfill_config_defaults_at(path: &Path) {
         .or_insert_with(|| json!(DEFAULT_OUTBOUND_QUEUE_CAP));
     ms.entry("auth_timeout_secs".to_string())
         .or_insert_with(|| json!(DEFAULT_AUTH_TIMEOUT_SECS));
+    ms.entry("stream_poll_interval_secs".to_string())
+        .or_insert_with(|| json!(DEFAULT_STREAM_POLL_INTERVAL_SECS));
     if *ms != before {
         if let Ok(pretty) = serde_json::to_string_pretty(&root) {
             let _ = std::fs::write(path, pretty);
@@ -436,6 +489,128 @@ fn delete_frame(message_id: &str, channel_id: &str) -> Value {
     })
 }
 
+/// Build a Picarto PMI moderation frame. `timeout`/`untimeout` have no Picarto
+/// primitive and return `None` (local canonical enforcement still applies).
+fn moderation_frame(action: &str, handle: &str) -> Option<Value> {
+    let display_name = handle.trim().trim_start_matches('@');
+    if display_name.is_empty() {
+        return None;
+    }
+    let frame_type = match action {
+        "ban" => "banUser",
+        "unban" => "unbanUser",
+        "kick" => "clearUser",
+        _ => return None,
+    };
+    Some(json!({ "type": frame_type, "displayName": display_name }))
+}
+
+/// Build a moderator query from the engine-routed command, mirroring the other
+/// adapters. The engine adds `actor.uuid7` and resolves the target from the
+/// canonical user DB.
+fn build_mod_query(
+    command_name: &str,
+    raw_args: &str,
+    author: &str,
+    channel_id: &str,
+    default_timeout_secs: i32,
+) -> Option<(String, Value)> {
+    let mut tokens = raw_args.split_whitespace();
+    match command_name {
+        "ban" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_ban".to_string(),
+                json!({
+                    "platform": PLATFORM,
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": PLATFORM, "handle": author },
+                }),
+            ))
+        }
+        "timeout" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let mut duration_secs = default_timeout_secs;
+            let mut reason = String::new();
+            if let Some(d) = tokens.next() {
+                if let Ok(secs) = d.parse::<i32>() {
+                    duration_secs = secs;
+                } else {
+                    reason = d.to_string();
+                }
+            }
+            let rest: Vec<&str> = tokens.collect();
+            if !rest.is_empty() {
+                if !reason.is_empty() {
+                    reason = format!("{} {}", reason, rest.join(" "));
+                } else {
+                    reason = rest.join(" ");
+                }
+            }
+            Some((
+                "mod_timeout".to_string(),
+                json!({
+                    "platform": PLATFORM,
+                    "handle": target,
+                    "duration_secs": duration_secs,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": PLATFORM, "handle": author },
+                }),
+            ))
+        }
+        "kick" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            Some((
+                "mod_kick".to_string(),
+                json!({
+                    "platform": PLATFORM,
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": PLATFORM, "handle": author },
+                }),
+            ))
+        }
+        "unban" | "untimeout" => {
+            let target = tokens.next()?.trim_start_matches('@').to_string();
+            if target.is_empty() {
+                return None;
+            }
+            let reason = tokens.collect::<Vec<_>>().join(" ");
+            let query_id = if command_name == "unban" {
+                "mod_unban"
+            } else {
+                "mod_untimeout"
+            };
+            Some((
+                query_id.to_string(),
+                json!({
+                    "platform": PLATFORM,
+                    "handle": target,
+                    "reason": reason,
+                    "channel_id": channel_id,
+                    "actor": { "platform": PLATFORM, "handle": author },
+                }),
+            ))
+        }
+        _ => None,
+    }
+}
+
 // ── engine plumbing ────────────────────────────────────────────────────────
 
 #[derive(Clone, Default)]
@@ -520,7 +695,7 @@ async fn run_picarto_session(
     settings: &Settings,
     write: &Arc<AsyncMutex<WsWriteHalf>>,
     identity: &Arc<AsyncMutex<EngineIdentity>>,
-    outbound: &mut mpsc::Receiver<SendToPlatforms>,
+    outbound: &mut mpsc::Receiver<PicartoOutbound>,
 ) -> Result<(), String> {
     let url = build_picarto_url(&settings.username, &settings.oauth_token);
     let mut request = url
@@ -624,11 +799,18 @@ async fn run_picarto_session(
             }
             send = outbound.recv() => {
                 match send {
-                    Some(send) => {
+                    Some(PicartoOutbound::Send(send)) => {
                         if let Err(e) = handle_outbound(&mut ws, &send).await {
                             error!("{e}");
                             return Err(e);
                         }
+                    }
+                    Some(PicartoOutbound::ModerationFrame(frame)) => {
+                        let text = frame.to_string();
+                        ws.send(WsMessage::Text(text.clone()))
+                            .await
+                            .map_err(|e| format!("picarto moderation frame failed: {e}"))?;
+                        info!("[Picarto Moderation] sent {}", text);
                     }
                     None => return Ok(()),
                 }
@@ -641,7 +823,7 @@ async fn run_picarto_task(
     settings: Settings,
     write: Arc<AsyncMutex<WsWriteHalf>>,
     identity: Arc<AsyncMutex<EngineIdentity>>,
-    mut outbound: mpsc::Receiver<SendToPlatforms>,
+    mut outbound: mpsc::Receiver<PicartoOutbound>,
 ) {
     let base = settings.reconnect_base_secs.max(1);
     let max = settings.reconnect_max_secs.max(base);
@@ -668,6 +850,213 @@ async fn run_picarto_task(
         tokio::time::sleep(Duration::from_secs(backoff as u64)).await;
         backoff = (backoff.saturating_mul(2)).min(max).max(if backoff >= 300 { 300 } else { 0 });
     }
+}
+
+// ── stream start/end monitor (best-effort public channel API) ──────────────
+
+fn now_unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn now_utc_iso() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_iso(secs)
+}
+
+fn format_utc_iso(secs: u64) -> String {
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let hh = rem / 3_600;
+    let mm = (rem % 3_600) / 60;
+    let ss = rem % 60;
+    let z = days as i64 + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y } as u64;
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss)
+}
+
+/// Normalize Picarto's `last_live` (`YYYY-MM-DD HH:MM:SS`, assumed UTC) to ISO.
+fn normalize_picarto_time(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.len() < 19 {
+        return None;
+    }
+    let sep = t.as_bytes()[10];
+    let body = if sep == b' ' || sep == b'T' {
+        format!("{}T{}", &t[..10], &t[11..19])
+    } else {
+        t.to_string()
+    };
+    if body.ends_with('Z')
+        || body.contains('+')
+        || body.rfind('-').is_some_and(|i| i > 10)
+        || body.len() != 19
+    {
+        Some(body)
+    } else {
+        Some(format!("{body}Z"))
+    }
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Parse the public channel endpoint into `Some((started_at, title, viewers))`
+/// when online, `Ok(None)` when offline, and `Err` on an unexpected shape.
+fn parse_picarto_channel(body: &Value) -> Result<Option<(String, String, i32)>, BoxError> {
+    let online = body
+        .get("online")
+        .and_then(Value::as_bool)
+        .ok_or("missing online field")?;
+    if !online {
+        return Ok(None);
+    }
+    let title = body.get("title").and_then(Value::as_str).unwrap_or("");
+    let viewers = body
+        .get("viewers")
+        .and_then(Value::as_i64)
+        .map(|n| n as i32)
+        .unwrap_or(0);
+    let started_at = body
+        .get("last_live")
+        .and_then(Value::as_str)
+        .and_then(normalize_picarto_time)
+        .unwrap_or_else(now_utc_iso);
+    Ok(Some((started_at, title.to_string(), viewers)))
+}
+
+async fn fetch_picarto_stream(
+    client: &reqwest::Client,
+    name: &str,
+) -> Result<Option<(String, String, i32)>, BoxError> {
+    let clean_name = name.trim().trim_start_matches('@');
+    let url = format!("https://api.picarto.tv/api/v1/channel/name/{clean_name}");
+    let body = client
+        .get(&url)
+        .header(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        )
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+    parse_picarto_channel(&body)
+}
+
+async fn emit_picarto_log(
+    write: &Arc<AsyncMutex<WsWriteHalf>>,
+    identity: &Arc<AsyncMutex<EngineIdentity>>,
+    log: String,
+) {
+    info!("{}", log);
+    send_container(
+        write,
+        identity,
+        EnginePayload::Log(Log {
+            log,
+            blob: vec![],
+        }),
+    )
+    .await;
+}
+
+async fn push_picarto_stats(
+    write: &Arc<AsyncMutex<WsWriteHalf>>,
+    identity: &Arc<AsyncMutex<EngineIdentity>>,
+    channel: &str,
+    viewers: i32,
+    is_live: bool,
+    title: &str,
+) {
+    send_container(
+        write,
+        identity,
+        EnginePayload::ChannelStats(ChannelStats {
+            platform: PLATFORM.to_string(),
+            channel: channel.to_string(),
+            viewers,
+            is_live,
+            title: title.to_string(),
+            updated_at: now_unix_millis(),
+        }),
+    )
+    .await;
+}
+
+fn stream_start_message(channel: &str, started_at: &str, title: &str) -> String {
+    format!(
+        "[stream-start] picarto: channel '{}' went live at {} — title: \"{}\"",
+        channel, started_at, title
+    )
+}
+
+fn stream_end_message(channel: &str, ended_at: &str) -> String {
+    format!(
+        "[stream-end] picarto: channel '{}' went offline at {}",
+        channel, ended_at
+    )
+}
+
+/// Poll Picarto's public channel info and emit `[stream-start]`/`[stream-end]`
+/// on live transitions. Best effort: failed polls are skipped quietly.
+fn spawn_stream_monitor(
+    client: reqwest::Client,
+    channel: String,
+    poll_interval_secs: u32,
+    write: Arc<AsyncMutex<WsWriteHalf>>,
+    identity: Arc<AsyncMutex<EngineIdentity>>,
+) {
+    tokio::spawn(async move {
+        let mut was_live = false;
+        let mut interval = tokio::time::interval(Duration::from_secs(
+            poll_interval_secs.max(1) as u64,
+        ));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            match fetch_picarto_stream(&client, &channel).await {
+                Ok(Some((started_at, title, viewers))) => {
+                    push_picarto_stats(&write, &identity, &channel, viewers, true, &title).await;
+                    if !was_live {
+                        was_live = true;
+                        emit_picarto_log(
+                            &write,
+                            &identity,
+                            stream_start_message(&channel, &started_at, &title),
+                        )
+                        .await;
+                    }
+                }
+                Ok(None) => {
+                    push_picarto_stats(&write, &identity, &channel, 0, false, "").await;
+                    if was_live {
+                        was_live = false;
+                        emit_picarto_log(
+                            &write,
+                            &identity,
+                            stream_end_message(&channel, &now_utc_iso()),
+                        )
+                        .await;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    });
 }
 
 // ── main ───────────────────────────────────────────────────────────────────
@@ -761,7 +1150,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let queue_cap = settings.outbound_queue_cap.max(1) as usize;
-    let (outbound_tx, outbound_rx) = mpsc::channel::<SendToPlatforms>(queue_cap);
+    let (outbound_tx, outbound_rx) = mpsc::channel::<PicartoOutbound>(queue_cap);
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    register_commands(&write_shared, &identity).await;
 
     let write_for_engine = Arc::clone(&write_shared);
     let identity_for_engine = Arc::clone(&identity);
@@ -797,7 +1189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         send_container(&write_for_engine, &identity_for_engine, reply).await;
                     }
                     Some(ModulePayload::SendToPlatforms(send)) => {
-                        match outbound_tx.try_send(send) {
+                        match outbound_tx.try_send(PicartoOutbound::Send(Box::new(send))) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
                                 warn!("Picarto outbound queue full — dropping platform send");
@@ -807,12 +1199,118 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     }
+                    Some(ModulePayload::MessagePreProcess(pre)) => {
+                        if !pre.message_uuid7.is_empty() {
+                            let receipt = EnginePayload::MessageAck(MessageAck {
+                                message_uuid7: pre.message_uuid7.clone(),
+                            });
+                            send_container(&write_for_engine, &identity_for_engine, receipt).await;
+                        }
+                        let Some(chat) = pre.raw_message else {
+                            continue;
+                        };
+                        let Some(cmd) = chat.command.clone() else {
+                            continue;
+                        };
+                        if cmd.command_name != "ban"
+                            && cmd.command_name != "timeout"
+                            && cmd.command_name != "kick"
+                            && cmd.command_name != "unban"
+                            && cmd.command_name != "untimeout"
+                        {
+                            continue;
+                        }
+                        let author = chat
+                            .user_data
+                            .as_ref()
+                            .map(|u| u.username.clone())
+                            .unwrap_or_default();
+                        if chat.platform == PLATFORM {
+                            if let Some((qid, mut payload)) = build_mod_query(
+                                &cmd.command_name,
+                                &cmd.raw_args,
+                                &author,
+                                &chat.channel_id,
+                                DEFAULT_TIMEOUT_SECS,
+                            ) {
+                                if !chat.user_uuid7.trim().is_empty() {
+                                    payload["actor"]["uuid7"] = json!(chat.user_uuid7);
+                                }
+                                let query = EnginePayload::DatabaseQuery(DatabaseQuery {
+                                    query_id: qid,
+                                    sql: payload.to_string(),
+                                    params: vec![],
+                                });
+                                send_container(&write_for_engine, &identity_for_engine, query)
+                                    .await;
+                            } else {
+                                warn!(
+                                    "Routed '{}' command not parsed from '{}' — acking without action",
+                                    cmd.command_name, chat.raw_message
+                                );
+                            }
+                        }
+                        let ack = EnginePayload::MessagePreProcess(MessagePreProcess {
+                            audio: pre.audio,
+                            audio_type: pre.audio_type,
+                            message_uuid7: pre.message_uuid7,
+                            raw_message: Some(chat),
+                        });
+                        send_container(&write_for_engine, &identity_for_engine, ack).await;
+                    }
+                    Some(ModulePayload::DatabaseQueryResult(res)) => {
+                        if res.query_id == "mod_execute" {
+                            match serde_json::from_slice::<Value>(&res.result_blob) {
+                                Ok(payload) => {
+                                    let platform = payload
+                                        .get("platform")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if platform.is_empty() || platform == PLATFORM {
+                                        let action = payload
+                                            .get("action")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        let handle = payload
+                                            .get("handle")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if action.is_empty() || handle.is_empty() {
+                                            warn!(
+                                                "Picarto mod_execute missing action or handle: {}",
+                                                payload
+                                            );
+                                        } else if let Some(frame) = moderation_frame(action, handle) {
+                                            match outbound_tx
+                                                .try_send(PicartoOutbound::ModerationFrame(frame))
+                                            {
+                                                Ok(()) => {}
+                                                Err(mpsc::error::TrySendError::Full(_)) => warn!(
+                                                    "Picarto outbound queue full — dropping moderation frame for '{}'",
+                                                    handle
+                                                ),
+                                                Err(mpsc::error::TrySendError::Closed(_)) => error!(
+                                                    "Picarto outbound queue closed — moderation frame dropped"
+                                                ),
+                                            }
+                                        } else {
+                                            warn!(
+                                                "Picarto native moderation has no primitive for action '{}' (user '{}') — canonical DB state still applies",
+                                                action, handle
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("Picarto mod_execute payload parse failed: {}", e)
+                                }
+                            }
+                        }
+                    }
                     Some(ModulePayload::Shutdown(_)) => {
                         info!("Engine requested shutdown — exiting");
                         std::process::exit(0);
                     }
-                    // Adapters only produce MessagePreProcess; never echo a
-                    // stage ack for platform-originated messages.
                     _ => {}
                 }
             }
@@ -831,6 +1329,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             instance: conn.instance_uuid7,
                             module: conn.config.module_name,
                         };
+                        // The engine forgets a session's commands when the socket
+                        // drops — re-register on the fresh session.
+                        register_commands(&write_for_engine, &identity_for_engine).await;
                         read = r;
                         break;
                     }
@@ -842,6 +1343,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+
+    let monitor_channel = settings.username.clone();
+    let monitor_interval = settings.stream_poll_interval_secs;
+    spawn_stream_monitor(
+        reqwest::Client::new(),
+        monitor_channel,
+        monitor_interval,
+        Arc::clone(&write_shared),
+        Arc::clone(&identity),
+    );
 
     tokio::spawn(run_picarto_task(
         settings,
@@ -959,6 +1470,67 @@ mod tests {
     }
 
     #[test]
+    fn builds_moderation_frames_and_skips_unsupported_actions() {
+        assert_eq!(
+            moderation_frame("ban", "@alice"),
+            Some(json!({"type": "banUser", "displayName": "alice"}))
+        );
+        assert_eq!(
+            moderation_frame("unban", "alice"),
+            Some(json!({"type": "unbanUser", "displayName": "alice"}))
+        );
+        assert_eq!(
+            moderation_frame("kick", "@alice"),
+            Some(json!({"type": "clearUser", "displayName": "alice"}))
+        );
+        assert_eq!(moderation_frame("timeout", "alice"), None);
+        assert_eq!(moderation_frame("untimeout", "alice"), None);
+        assert_eq!(moderation_frame("ban", "@"), None);
+    }
+
+    #[test]
+    fn builds_mod_queries_for_all_five_commands() {
+        let (qid, p) = build_mod_query("ban", "@alice spam", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_ban");
+        assert_eq!(p["platform"], "picarto");
+        assert_eq!(p["handle"], "alice");
+        assert_eq!(p["reason"], "spam");
+        assert_eq!(p["channel_id"], "chan-1");
+        assert_eq!(p["actor"]["handle"], "mod");
+
+        let (qid, p) = build_mod_query("timeout", "@alice 60 spam", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_timeout");
+        assert_eq!(p["duration_secs"], 60);
+        assert_eq!(p["reason"], "spam");
+
+        let (qid, p) = build_mod_query("kick", "@alice bye", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_kick");
+        assert_eq!(p["reason"], "bye");
+
+        let (qid, p) = build_mod_query("unban", "@alice ok", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_unban");
+        assert_eq!(p["handle"], "alice");
+
+        let (qid, _) = build_mod_query("untimeout", "@alice ok", "mod", "chan-1", 300).unwrap();
+        assert_eq!(qid, "mod_untimeout");
+
+        assert!(build_mod_query("nope", "@alice", "mod", "chan-1", 300).is_none());
+        assert!(build_mod_query("ban", "", "mod", "chan-1", 300).is_none());
+    }
+
+    #[test]
+    fn registered_commands_include_all_five_mod_actions() {
+        let names: Vec<String> = moderation_commands()
+            .into_iter()
+            .map(|c| c.command_name)
+            .collect();
+        for expected in ["ban", "timeout", "kick", "unban", "untimeout"] {
+            assert!(names.iter().any(|n| n == expected), "missing {expected}");
+        }
+        assert_eq!(names.len(), 5);
+    }
+
+    #[test]
     fn maps_picarto_message_to_chat_message() {
         let m = extract_chat_messages(&frame_message()).remove(0);
         let chat = m.to_chat_message();
@@ -1055,6 +1627,7 @@ mod tests {
                 reconnect_max_secs: 60,
                 outbound_queue_cap: 8,
                 auth_timeout_secs: 12,
+                stream_poll_interval_secs: DEFAULT_STREAM_POLL_INTERVAL_SECS,
             }
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1101,6 +1674,7 @@ mod tests {
                 reconnect_max_secs: DEFAULT_RECONNECT_MAX_SECS,
                 outbound_queue_cap: DEFAULT_OUTBOUND_QUEUE_CAP,
                 auth_timeout_secs: DEFAULT_AUTH_TIMEOUT_SECS,
+                stream_poll_interval_secs: DEFAULT_STREAM_POLL_INTERVAL_SECS,
             }
         );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
@@ -1186,4 +1760,29 @@ mod tests {
         assert_eq!(next_backoff(30, 30), 30);
         assert_eq!(next_backoff(u32::MAX, 30), 30);
     }
+
+    #[test]
+    fn parses_picarto_live_and_offline() {
+        let live = json!({"online": true, "last_live": "2026-09-24 20:00:00", "title": "Draw", "viewers": 12});
+        assert_eq!(
+            parse_picarto_channel(&live).unwrap(),
+            Some(("2026-09-24T20:00:00Z".into(), "Draw".into(), 12))
+        );
+        let offline = json!({"online": false});
+        assert_eq!(parse_picarto_channel(&offline).unwrap(), None);
+        assert!(parse_picarto_channel(&json!({})).is_err());
+    }
+
+    #[test]
+    fn picarto_stream_boundary_messages_format_exactly() {
+        assert_eq!(
+            stream_start_message("vulbyte", "2026-09-24T20:00:00Z", "Draw"),
+            "[stream-start] picarto: channel 'vulbyte' went live at 2026-09-24T20:00:00Z — title: \"Draw\""
+        );
+        assert_eq!(
+            stream_end_message("vulbyte", "2026-09-24T22:00:00Z"),
+            "[stream-end] picarto: channel 'vulbyte' went offline at 2026-09-24T22:00:00Z"
+        );
+    }
+
 }
